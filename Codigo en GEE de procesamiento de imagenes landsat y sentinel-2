@@ -1,0 +1,534 @@
+// CODIGO GEE PARA PRODUCTOS LANDSAT 
+// =========================================================================
+// 1. DELIMITACIÓN AUTOMÁTICA SEGÚN AVISO SENAMHI
+// =========================================================================
+var departamentos = ee.FeatureCollection('FAO/GAUL/2015/level1');
+
+var lista_afectados = [
+  'Amazonas', 'Ayacucho', 'Cusco', 'Huánuco', 'Junín', 
+  'Loreto', 'Madre de Dios', 'Pasco', 'Puno', 'San Martín', 'Ucayali'
+];
+
+var zona_aviso = departamentos
+  .filter(ee.Filter.eq('ADM0_NAME', 'Peru'))
+  .filter(ee.Filter.inList('ADM1_NAME', lista_afectados));
+
+var aoi = zona_aviso.geometry();
+Map.centerObject(zona_aviso, 5);
+
+// -------------------------------------------------------------------------
+// DEFINICIÓN DE FECHAS CLAVE (Doble Filtro Temporal)
+// -------------------------------------------------------------------------
+var aire_inicio = '2026-05-10';
+var aire_fin    = '2026-05-12';
+
+var landsat_inicio = '2026-05-10';
+var landsat_fin    = '2026-05-18';
+
+// =========================================================================
+// FUNCIÓN DE MÁSCARA DE NUBES Y SOMBRAS (MÉTODO DEL PROFESOR)
+// =========================================================================
+function maskLandsat(image){
+  var qa = image.select('QA_PIXEL');
+  var cloudMask = qa.bitwiseAnd(1 << 3).eq(0)
+              .and(qa.bitwiseAnd(1 << 5).eq(0));
+  return image.updateMask(cloudMask);
+}
+
+// =========================================================================
+// 2. CARGA DE RECURSOS METEOROLÓGICOS Y SATELITALES
+// =========================================================================
+
+// --- A) Temperatura del Aire a 2m (ERA5: 10 al 12 de Mayo) ---
+var t_aire_friaje = ee.ImageCollection("ECMWF/ERA5_LAND/HOURLY")
+  .filterDate(aire_inicio, aire_fin)
+  .filter(ee.Filter.eq('hour', 15)) // Sincronizado a las 10:00 AM hora peruana (15:00 UTC)
+  .select('temperature_2m')
+  .mean()
+  .subtract(273.15) // Kelvin a Celsius
+  .rename('T_aire_2m')
+  .clip(aoi);
+
+// --- B) Colección Landsat 8 Limpia (10 al 18 de Mayo) ---
+var coleccion_limpia = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
+  .filterBounds(aoi)
+  .filterDate(landsat_inicio, landsat_fin)
+  .filter(ee.Filter.lt('CLOUD_COVER', 70))
+  .map(maskLandsat);
+
+print("Escenas Landsat procesadas (10-18 May):", coleccion_limpia.size());
+
+var mosaico_limpio = coleccion_limpia.median();
+
+// =========================================================================
+// 3. CÁLCULO DE PRODUCTOS DERIVADOS DE LANDSAT
+// =========================================================================
+var banda_termica = mosaico_limpio.select('ST_B10');
+var lst_celsius = banda_termica.multiply(0.00341802).add(-124.15).rename('LST_Celsius');
+var lst_recortada = lst_celsius.updateMask(lst_celsius.gt(5.0).and(lst_celsius.lt(45.0))).clip(aoi);
+
+var ndvi = mosaico_limpio.normalizedDifference(['SR_B5', 'SR_B4']).rename('NDVI').clip(aoi);
+var ndmi = mosaico_limpio.normalizedDifference(['SR_B5', 'SR_B6']).rename('NDMI').clip(aoi);
+
+// =========================================================================
+// 4. GENERACIÓN DE TABLA DE DATOS ESTADÍSTICOS COMPARATIVA
+// =========================================================================
+print("📊 CALCULANDO TABLA DE ESTADÍSTICAS POR DEPARTAMENTO AFECTADO...");
+
+var imagen_analisis = lst_recortada.addBands(ndvi).addBands(ndmi).addBands(t_aire_friaje);
+
+var estadisticas_regionales = imagen_analisis.reduceRegions({
+  collection: zona_aviso,
+  reducer: ee.Reducer.mean(),
+  scale: 5000, 
+  tileScale: 4
+});
+
+var lista_tabla = estadisticas_regionales.map(function(feature) {
+  var val_lst = feature.get('LST_Celsius');
+  var val_t2m = feature.get('T_aire_2m');
+  
+  var lst_final = ee.Algorithms.If(
+    val_lst, 
+    ee.Number(val_lst).format('%.2f'), 
+    'Enmascarado/Nublado'
+  );
+  
+  var t2m_final = ee.Algorithms.If(val_t2m, ee.Number(val_t2m).format('%.2f'), 'Sin datos');
+
+  return ee.Feature(null, {
+    'Departamento': feature.get('ADM1_NAME'),
+    'T_Aire 2m (10-12 May °C)': t2m_final,
+    'LST Landsat (10-18 May °C)': lst_final,
+    'NDVI Promedio': ee.Algorithms.If(feature.get('NDVI'), ee.Number(feature.get('NDVI')).format('%.3f'), 'Cubierto'),
+    'NDMI Promedio': ee.Algorithms.If(feature.get('NDMI'), ee.Number(feature.get('NDMI')).format('%.3f'), 'Cubierto')
+  });
+});
+
+print("📋 TABLA MULTITEMPORAL DEL FRIAJE:", lista_tabla.sort('T_Aire 2m (10-12 May °C)'));
+
+// =========================================================================
+// 5. VISUALIZACIÓN INTERACTIVA EN EL MAPA
+// =========================================================================
+Map.layers().reset();
+Map.addLayer(ee.Image().paint(zona_aviso, 0, 2), {palette: '333333'}, 'Límites del Aviso');
+
+Map.addLayer(t_aire_friaje, {min: 12.0, max: 26.0, palette: ['#00008b', '#0000ff', '#00ffff', '#a2cd5a', '#ffff00', '#ff7f00']}, '1. Temp del Aire a 2m (Masa Fría: 10-12 May)', true);
+Map.addLayer(lst_recortada, {min: 10.0, max: 32.0, palette: ['0000ff', '00ffff', 'ffff00', 'ff0000']}, '2. Temperatura Superficial LST (Landsat: 10-18 May)', false);
+
+// Ajustado el estiramiento espectral para que la composición resalte mucho mejor en la selva
+Map.addLayer(mosaico_limpio.clip(aoi), {bands: ['SR_B5', 'SR_B6', 'SR_B4'], min: 1000, max: 22000}, '3. Comp. Humedad Suelo B5-B6-B4 (Landsat: 10-18 May)', false);
+
+var paleta_ndvi = ['ffffff', 'ce7e45', 'dfc920', '33a02c', '227122'];
+Map.addLayer(ndvi, {min: 0.0, max: 0.8, palette: paleta_ndvi}, '4. Vigor Vegetal NDVI (Landsat: 10-18 May)', false);
+
+var paleta_ndmi = ['8c510a', 'd8b365', 'f6e8c3', 'c7eae5', '5ab4ac', '01665e'];
+Map.addLayer(ndmi, {min: -0.2, max: 0.6, palette: paleta_ndmi}, '5. Humedad Cobertura NDMI (Landsat: 10-18 May)', false);
+
+// =========================================================================
+// 6. INSPECTOR DE PÍXELES INTERACTIVO (PANEL IZQUIERDO)
+// =========================================================================
+var panel_inspector = ui.Panel({
+  style: {position: 'top-left', padding: '12px', width: '310px'},
+  layout: ui.Panel.Layout.flow('vertical')
+});
+
+var titulo_ins = ui.Label({value: '🔍 Inspector de Friaje Cruzado', style: {fontWeight: 'bold', fontSize: '15px', color: '#002244'}});
+var instruccion = ui.Label({value: 'Haz clic en el mapa para analizar las variables combinadas en sus respectivas fechas.', style: {fontSize: '11px', color: '#555555'}});
+
+panel_inspector.add(titulo_ins);
+panel_inspector.add(instruccion);
+Map.add(panel_inspector);
+
+Map.onClick(function(coordenadas) {
+  panel_inspector.clear();
+  panel_inspector.add(titulo_ins);
+  panel_inspector.add(ui.Label({value: '⏳ Extrayendo datos multitemporales...', style: {fontStyle: 'italic', color: '#888888'}}));
+
+  var punto = ee.Geometry.Point([coordenadas.lon, coordenadas.lat]);
+  
+  var valores_pixel = imagen_analisis.reduceRegion({
+    reducer: ee.Reducer.first(),
+    geometry: punto,
+    scale: 30
+  });
+
+  valores_pixel.evaluate(function(resultado) {
+    panel_inspector.clear();
+    panel_inspector.add(titulo_ins);
+    panel_inspector.add(ui.Label({value: '📍 Coordenadas:', style: {fontWeight: 'bold', fontSize: '12px'}}));
+    panel_inspector.add(ui.Label({value: 'Lat: ' + coordenadas.lat.toFixed(4) + ' | Lon: ' + coordenadas.lon.toFixed(4), style: {fontSize: '11px', fontFamily: 'monospace'}}));
+    panel_inspector.add(ui.Label({value: '---------------------------------', style: {color: '#ccc'}}));
+
+    if (resultado) {
+      var txt_t2m = resultado.T_aire_2m !== null ? resultado.T_aire_2m.toFixed(1) + ' °C' : 'Sin datos';
+      var txt_lst = resultado.LST_Celsius !== null ? resultado.LST_Celsius.toFixed(1) + ' °C' : 'Enmascarado por nubes';
+      var txt_ndvi = resultado.NDVI !== null ? resultado.NDVI.toFixed(3) : 'Sin datos';
+      var txt_ndmi = resultado.NDMI !== null ? resultado.NDMI.toFixed(3) : 'Sin datos';
+
+      panel_inspector.add(ui.Label({value: '❄️ T. Aire 2m (10-12 May): ' + txt_t2m, style: {fontSize: '11.5px', fontWeight: 'bold', color: '#00008b'}}));
+      panel_inspector.add(ui.Label({value: '🌡️ LST Suelo (10-18 May): ' + txt_lst, style: {fontSize: '11.5px', fontWeight: 'bold', color: '#d32f2f'}}));
+      panel_inspector.add(ui.Label({value: '🌿 NDVI Vegetación (10-18 May): ' + txt_ndvi, style: {fontSize: '11px', color: '#388e3c'}}));
+      panel_inspector.add(ui.Label({value: '💧 NDMI Humedad (10-18 May): ' + txt_ndmi, style: {fontSize: '11px', color: '#00796b'}}));
+    } else {
+      panel_inspector.add(ui.Label({value: '❌ Error al leer los datos.', style: {color: 'red'}}));
+    }
+    
+    panel_inspector.add(ui.Label({value: '---------------------------------', style: {color: '#ccc'}}));
+    panel_inspector.add(instruccion);
+  });
+});
+
+// =========================================================================
+// 7. SISTEMA DE LEYENDAS MÚLTIPLES COMPLETO (PANEL DERECHO)
+// =========================================================================
+var panel_leyendas = ui.Panel({
+  style: {position: 'bottom-right', padding: '10px', width: '290px', maxHeight: '500px'}
+});
+
+var hacerFila = function(color, texto) {
+  var cajaColor = ui.Label({style: {backgroundColor: color, padding: '8px', margin: '0 4px 0 0', border: '1px solid #999'}});
+  var valorTexto = ui.Label({value: texto, style: {margin: '2px 0 0 6px', fontSize: '11px'}});
+  return ui.Panel({widgets: [cajaColor, valorTexto], layout: ui.Panel.Layout.flow('horizontal')});
+};
+
+var crearSeparador = function() {
+  return ui.Label({value: '---------------------------------------', style: {color: '#bbb', margin: '6px 0', textAlign: 'center', width: '100%'}});
+};
+
+// --- LEYENDA 1: TEMPERATURA DEL AIRE ---
+panel_leyendas.add(ui.Label({value: '❄️ Temp. del Aire a 2m (10-12 May)', style: {fontWeight: 'bold', fontSize: '12px', color: '#00008b'}}));
+panel_leyendas.add(hacerFila('#ff7f00', '>= 24.0 °C (Condición Normal)'));
+panel_leyendas.add(hacerFila('#a2cd5a', '17.0 - 23.9 °C (Descenso Térmico)'));
+panel_leyendas.add(hacerFila('#00ffff', '14.0 - 16.9 °C (Friaje Intenso)'));
+panel_leyendas.add(hacerFila('#0000ff', '< 14.0 °C (Friaje Extremo)'));
+
+panel_leyendas.add(crearSeparador());
+
+// --- LEYENDA 2: LST LANDSAT ---
+panel_leyendas.add(ui.Label({value: '🌡️ LST Superficie (10-18 May)', style: {fontWeight: 'bold', fontSize: '12px', color: '#d32f2f'}}));
+panel_leyendas.add(hacerFila('#ff0000', '>= 28.0 °C (Suelo Cálido / Desnudo)'));
+panel_leyendas.add(hacerFila('#ffff00', '21.0 - 27.9 °C (Suelo Templado)'));
+panel_leyendas.add(hacerFila('#00ffff', '< 21.0 °C (Suelo Frío / Cobertura Húmeda)'));
+
+panel_leyendas.add(crearSeparador());
+
+// --- LEYENDA 3: COMPOSICIÓN DE HUMEDAD B5-B6-B4 ---
+panel_leyendas.add(ui.Label({value: '🎨 Comp. Humedad Suelo B5-B6-B4', style: {fontWeight: 'bold', fontSize: '12px', color: '#cf4817'}}));
+panel_leyendas.add(hacerFila('#c62828', 'Rojo Intenso: Bosque denso / Vegetación vigorosa'));
+panel_leyendas.add(hacerFila('#ff8a65', 'Anaranjado/Salmón: Cultivos jóvenes o matorral disperso'));
+panel_leyendas.add(hacerFila('#a1887f', 'Marrón Claro/Verdoso: Suelo expuesto / Agrícola limpio'));
+panel_leyendas.add(hacerFila('#4e342e', 'Marrón Oscuro: Suelo saturado / Alta retención de humedad'));
+panel_leyendas.add(hacerFila('#0d47a1', 'Azul Oscuro/Negro: Cuerpos de agua o zonas inundadas'));
+
+panel_leyendas.add(crearSeparador());
+
+// --- LEYENDA 4: NDVI ---
+panel_leyendas.add(ui.Label({value: '🌿 Vigor Vegetal NDVI (10-18 May)', style: {fontWeight: 'bold', fontSize: '12px', color: '#227122'}}));
+panel_leyendas.add(hacerFila('#227122', '> 0.60 (Bosque denso / Vigor alto)'));
+panel_leyendas.add(hacerFila('#33a02c', '0.40 - 0.60 (Vegetación intermedia)'));
+panel_leyendas.add(hacerFila('#dfc920', '0.20 - 0.40 (Matorral bajo / Suelo adyacente)'));
+panel_leyendas.add(hacerFila('#ce7e45', '< 0.20 (Suelo desnudo / Antrópico)'));
+
+panel_leyendas.add(crearSeparador());
+
+// --- LEYENDA 5: NDMI ---
+panel_leyendas.add(ui.Label({value: '💧 Humedad Cobertura NDMI (10-18 May)', style: {fontWeight: 'bold', fontSize: '12px', color: '#01665e'}}));
+panel_leyendas.add(hacerFila('#01665e', '> 0.40 (Contenido hídrico muy alto)'));
+panel_leyendas.add(hacerFila('#5ab4ac', '0.10 - 0.40 (Humedad normal / Estable)'));
+panel_leyendas.add(hacerFila('#f6e8c3', '-0.10 - 0.10 (Humedad baja)'));
+panel_leyendas.add(hacerFila('#8c510a', '< -0.10 (Estrés hídrico / Suelo seco)'));
+
+Map.add(panel_leyendas);
+// =========================================================================
+// 8. CONFIGURACIÓN DE EXPORTACIÓN A GOOGLE DRIVE (.TIF)
+// =========================================================================
+
+// --- Exportar Temperatura del Aire (ERA5 - Escala Regional) ---
+Export.image.toDrive({
+  image: t_aire_friaje,
+  description: 'Exportar_TAire_Friaje_2026',
+  fileNamePrefix: 'TAire_2m_Friaje_Mayo2026',
+  folder: 'GEE_Friaje_Peru', // Se creará esta carpeta en tu Drive
+  region: aoi,
+  scale: 1000, // Resolución adecuada para ERA5-Land sin saturar memoria
+  maxPixels: 1e13
+});
+
+// --- Exportar Temperatura Superficial (LST Landsat 8 - 30m) ---
+Export.image.toDrive({
+  image: lst_recortada,
+  description: 'Exportar_LST_Landsat_2026',
+  fileNamePrefix: 'LST_Landsat_Friaje_Mayo2026',
+  folder: 'GEE_Friaje_Peru',
+  region: aoi,
+  scale: 30, // Resolución nativa de Landsat
+  maxPixels: 1e13
+});
+
+// --- Exportar Vigor Vegetal (NDVI Landsat 8 - 30m) ---
+Export.image.toDrive({
+  image: ndvi,
+  description: 'Exportar_NDVI_Landsat_2026',
+  fileNamePrefix: 'NDVI_Landsat_Friaje_Mayo2026',
+  folder: 'GEE_Friaje_Peru',
+  region: aoi,
+  scale: 30,
+  maxPixels: 1e13
+});
+
+// --- Exportar Humedad de Cobertura (NDMI Landsat 8 - 30m) ---
+Export.image.toDrive({
+  image: ndmi,
+  description: 'Exportar_NDMI_Landsat_2026',
+  fileNamePrefix: 'NDMI_Landsat_Friaje_Mayo2026',
+  folder: 'GEE_Friaje_Peru',
+  region: aoi,
+  scale: 30,
+  maxPixels: 1e13
+});
+// --- Exportar Composición Multibanda B5-B6-B4 (Landsat 8 - 30m) ---
+var composicion_exportar = mosaico_limpio.select(['SR_B5', 'SR_B6', 'SR_B4']).clip(aoi);
+Export.image.toDrive({
+  image: composicion_exportar,
+  description: 'Exportar_Composicion_Humedad_Landsat_2026',
+  fileNamePrefix: 'Composicion_B5B6B4_Landsat_Mayo2026',
+  folder: 'GEE_Friaje_Peru',
+  region: aoi,
+  scale: 30, 
+  maxPixels: 1e13
+});
+
+
+// CODIGO GEE PARA IMAGENES SENTINEL-2 
+// =========================================================================
+// 1. DELIMITACIÓN AUTOMÁTICA SEGÚN AVISO SENAMHI
+// =========================================================================
+var departamentos = ee.FeatureCollection('FAO/GAUL/2015/level1');
+
+var lista_afectados = [
+  'Amazonas', 'Ayacucho', 'Cusco', 'Huánuco', 'Junín', 
+  'Loreto', 'Madre de Dios', 'Pasco', 'Puno', 'San Martín', 'Ucayali'
+];
+
+var zona_aviso = departamentos
+  .filter(ee.Filter.eq('ADM0_NAME', 'Peru'))
+  .filter(ee.Filter.inList('ADM1_NAME', lista_afectados));
+
+var aoi = zona_aviso.geometry();
+Map.centerObject(zona_aviso, 5);
+
+// -------------------------------------------------------------------------
+// DEFINICIÓN DE FECHAS CLAVE (Sincronizado con Landsat)
+// -------------------------------------------------------------------------
+var s2_inicio = '2026-05-10';
+var s2_fin    = '2026-05-18';
+
+// =========================================================================
+// FUNCIÓN DE MÁSCARA DE NUBES PARA SENTINEL-2 (BANDA QA60)
+// =========================================================================
+function maskSentinel(image) {
+  var qa = image.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+      .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  return image.updateMask(mask).divide(10000); // Escalado a reflectancia 0-1
+}
+
+// =========================================================================
+// 2. CARGA DE RECURSOS SATELITALES
+// =========================================================================
+
+// --- Colección Sentinel-2 Armonizada Limpia ---
+var coleccion_s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(aoi)
+  .filterDate(s2_inicio, s2_fin)
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 70))
+  .map(maskSentinel);
+
+print("Escenas Sentinel-2 procesadas (10-18 May):", coleccion_s2.size());
+
+var mosaico_limpio = coleccion_s2.median();
+
+// =========================================================================
+// 3. CÁLCULO DE PRODUCTOS DERIVADOS DE SENTINEL-2 (Alta Resolución)
+// =========================================================================
+var ndvi = mosaico_limpio.normalizedDifference(['B8', 'B4']).rename('NDVI').clip(aoi);
+var ndmi = mosaico_limpio.normalizedDifference(['B8', 'B11']).rename('NDMI').clip(aoi);
+
+// =========================================================================
+// 4. GENERACIÓN DE TABLA DE DATOS ESTADÍSTICOS COMPARATIVA
+// =========================================================================
+print("📊 CALCULANDO TABLA DE ESTADÍSTICAS POR DEPARTAMENTO AFECTADO...");
+
+var imagen_analisis = ndvi.addBands(ndmi);
+
+var estadisticas_regionales = imagen_analisis.reduceRegions({
+  collection: zona_aviso,
+  reducer: ee.Reducer.mean(),
+  scale: 5000, // Escala regional idéntica para comparar manzanas con manzanas
+  tileScale: 4
+});
+
+var lista_tabla = estadisticas_regionales.map(function(feature) {
+  var val_ndvi = feature.get('NDVI');
+  var val_ndmi = feature.get('NDMI');
+  
+  var ndvi_final = ee.Algorithms.If(val_ndvi, ee.Number(val_ndvi).format('%.3f'), 'Cubierto');
+  var ndmi_final = ee.Algorithms.If(val_ndmi, ee.Number(val_ndmi).format('%.3f'), 'Cubierto');
+
+  return ee.Feature(null, {
+    'Departamento': feature.get('ADM1_NAME'),
+    'NDVI Promedio': ndvi_final,
+    'NDMI Promedio': ndmi_final
+  });
+});
+
+print("📋 TABLA RESUMEN DEL FRIAJE (Sentinel-2):", lista_tabla);
+
+// =========================================================================
+// 5. VISUALIZACIÓN INTERACTIVA EN EL MAPA
+// =========================================================================
+Map.layers().reset();
+Map.addLayer(ee.Image().paint(zona_aviso, 0, 2), {palette: '333333'}, 'Límites del Aviso');
+
+// Composición en Falso Color para Humedad (SWIR - NIR - Red)
+Map.addLayer(mosaico_limpio.clip(aoi), {bands: ['B11', 'B8', 'B4'], min: 0.05, max: 0.45}, '1. Comp. Humedad Suelo B11-B8-B4 (Sentinel: 10-18 May)', true);
+
+var paleta_ndvi = ['ffffff', 'ce7e45', 'dfc920', '33a02c', '227122'];
+Map.addLayer(ndvi, {min: 0.0, max: 0.8, palette: paleta_ndvi}, '2. Vigor Vegetal NDVI (Sentinel: 10-18 May)', false);
+
+var paleta_ndmi = ['8c510a', 'd8b365', 'f6e8c3', 'c7eae5', '5ab4ac', '01665e'];
+Map.addLayer(ndmi, {min: -0.2, max: 0.6, palette: paleta_ndmi}, '3. Humedad Cobertura NDMI (Sentinel: 10-18 May)', false);
+
+// =========================================================================
+// 6. INSPECTOR DE PÍXELES INTERACTIVO (PANEL IZQUIERDO)
+// =========================================================================
+var panel_inspector = ui.Panel({
+  style: {position: 'top-left', padding: '12px', width: '310px'},
+  layout: ui.Panel.Layout.flow('vertical')
+});
+
+var titulo_ins = ui.Label({value: '🔍 Inspector de Friaje Sentinel-2', style: {fontWeight: 'bold', fontSize: '15px', color: '#002244'}});
+var instruccion = ui.Label({value: 'Haz clic en el mapa para analizar las variables combinadas en sus respectivas fechas.', style: {fontSize: '11px', color: '#555555'}});
+
+panel_inspector.add(titulo_ins).add(instruccion);
+Map.add(panel_inspector);
+
+Map.onClick(function(coordenadas) {
+  panel_inspector.clear();
+  panel_inspector.add(titulo_ins);
+  panel_inspector.add(ui.Label({value: '⏳ Extrayendo datos de alta resolución...', style: {fontStyle: 'italic', color: '#888888'}}));
+
+  var punto = ee.Geometry.Point([coordenadas.lon, coordenadas.lat]);
+  
+  var valores_pixel = imagen_analisis.reduceRegion({
+    reducer: ee.Reducer.first(),
+    geometry: punto,
+    scale: 10 // Resolución nativa de las bandas visibles/NIR de Sentinel-2
+  });
+
+  valores_pixel.evaluate(function(resultado) {
+    panel_inspector.clear();
+    panel_inspector.add(titulo_ins);
+    panel_inspector.add(ui.Label({value: '📍 Coordenadas:', style: {fontWeight: 'bold', fontSize: '12px'}}));
+    panel_inspector.add(ui.Label({value: 'Lat: ' + coordenadas.lat.toFixed(4) + ' | Lon: ' + coordenadas.lon.toFixed(4), style: {fontSize: '11px', fontFamily: 'monospace'}}));
+    panel_inspector.add(ui.Label({value: '---------------------------------', style: {color: '#ccc'}}));
+
+    if (resultado) {
+      var txt_ndvi = resultado.NDVI !== null ? resultado.NDVI.toFixed(3) : 'Sin datos / Nube';
+      var txt_ndmi = resultado.NDMI !== null ? resultado.NDMI.toFixed(3) : 'Sin datos / Nube';
+
+      panel_inspector.add(ui.Label({value: '🌿 NDVI Vegetación (10-18 May): ' + txt_ndvi, style: {fontSize: '11.5px', fontWeight: 'bold', color: '#388e3c'}}));
+      panel_inspector.add(ui.Label({value: '💧 NDMI Humedad (10-18 May): ' + txt_ndmi, style: {fontSize: '11.5px', fontWeight: 'bold', color: '#00796b'}}));
+    } else {
+      panel_inspector.add(ui.Label({value: '❌ Error al leer los datos.', style: {color: 'red'}}));
+    }
+    
+    panel_inspector.add(ui.Label({value: '---------------------------------', style: {color: '#ccc'}}));
+    panel_inspector.add(instruccion);
+  });
+});
+
+// =========================================================================
+// 7. SISTEMA DE LEYENDAS MÚLTIPLES COMPLETO (PANEL DERECHO)
+// =========================================================================
+var panel_leyendas = ui.Panel({
+  style: {position: 'bottom-right', padding: '10px', width: '290px', maxHeight: '500px'}
+});
+
+var hacerFila = function(color, texto) {
+  var cajaColor = ui.Label({style: {backgroundColor: color, padding: '8px', margin: '0 4px 0 0', border: '1px solid #999'}});
+  var valorTexto = ui.Label({value: texto, style: {margin: '2px 0 0 6px', fontSize: '11px'}});
+  return ui.Panel({widgets: [cajaColor, valorTexto], layout: ui.Panel.Layout.flow('horizontal')});
+};
+
+var crearSeparador = function() {
+  return ui.Label({value: '---------------------------------------', style: {color: '#bbb', margin: '6px 0', textAlign: 'center', width: '100%'}});
+};
+
+// --- LEYENDA 1: COMPOSICIÓN DE HUMEDAD B11-B8-B4 ---
+panel_leyendas.add(ui.Label({value: '🎨 Comp. Humedad Suelo B11-B8-B4', style: {fontWeight: 'bold', fontSize: '12px', color: '#cf4817'}}));
+panel_leyendas.add(hacerFila('#227122', 'Verde Intenso: Vegetación densa / Bosque sano'));
+panel_leyendas.add(hacerFila('#ce7e45', 'Marrón / Ocre: Suelo expuesto o rastrojo seco'));
+panel_leyendas.add(hacerFila('#001133', 'Azul Oscuro / Negro: Cuerpos de agua limpios'));
+panel_leyendas.add(hacerFila('#66ccff', 'Cian / Azul Claro: Nubes persistentes o heladas'));
+
+panel_leyendas.add(crearSeparador());
+
+// --- LEYENDA 2: NDVI ---
+panel_leyendas.add(ui.Label({value: '🌿 Vigor Vegetal NDVI (10-18 May)', style: {fontWeight: 'bold', fontSize: '12px', color: '#227122'}}));
+panel_leyendas.add(hacerFila('#227122', '> 0.60 (Bosque denso / Vigor alto)'));
+panel_leyendas.add(hacerFila('#33a02c', '0.40 - 0.60 (Vegetación intermedia)'));
+panel_leyendas.add(hacerFila('#dfc920', '0.20 - 0.40 (Matorral bajo / Suelo adyacente)'));
+panel_leyendas.add(hacerFila('#ce7e45', '< 0.20 (Suelo desnudo / Antrópico)'));
+
+panel_leyendas.add(crearSeparador());
+
+// --- LEYENDA 3: NDMI ---
+panel_leyendas.add(ui.Label({value: '💧 Humedad Cobertura NDMI (10-18 May)', style: {fontWeight: 'bold', fontSize: '12px', color: '#01665e'}}));
+panel_leyendas.add(hacerFila('#01665e', '> 0.40 (Contenido hídrico muy alto)'));
+panel_leyendas.add(hacerFila('#5ab4ac', '0.10 - 0.40 (Humedad normal / Estable)'));
+panel_leyendas.add(hacerFila('#f6e8c3', '-0.10 - 0.10 (Humedad baja)'));
+panel_leyendas.add(hacerFila('#8c510a', '< -0.10 (Estrés hídrico / Suelo seco)'));
+
+Map.add(panel_leyendas);
+// =========================================================================
+// 8. CONFIGURACIÓN DE EXPORTACIÓN A GOOGLE DRIVE (.TIF) - SENTINEL-2
+// =========================================================================
+
+// --- Exportar Vigor Vegetal (NDVI Sentinel-2 - 10m) ---
+Export.image.toDrive({
+  image: ndvi,
+  description: 'Exportar_NDVI_Sentinel2_2026',
+  fileNamePrefix: 'NDVI_Sentinel2_Friaje_Mayo2026',
+  folder: 'GEE_Friaje_Peru_Sentinel',
+  region: aoi,
+  scale: 10, // Resolución nativa de las bandas B8 y B4
+  maxPixels: 1e13
+});
+
+// --- Exportar Humedad de Cobertura (NDMI Sentinel-2 - 20m) ---
+Export.image.toDrive({
+  image: ndmi,
+  description: 'Exportar_NDMI_Sentinel2_2026',
+  fileNamePrefix: 'NDMI_Sentinel2_Friaje_Mayo2026',
+  folder: 'GEE_Friaje_Peru_Sentinel',
+  region: aoi,
+  scale: 20, // Ajustado a 20m porque la banda SWIR (B11) tiene esa resolución nativa
+  maxPixels: 1e13
+});
+
+// --- Exportar Composición Multibanda B11-B8-B4 (Sentinel-2 - 10m) ---
+var composicion_exportar = mosaico_limpio.select(['B11', 'B8', 'B4']).clip(aoi);
+
+Export.image.toDrive({
+  image: composicion_exportar,
+  description: 'Exportar_Composicion_Humedad_Sentinel2_2026',
+  fileNamePrefix: 'Composicion_B11B8B4_Sentinel2_Mayo2026',
+  folder: 'GEE_Friaje_Peru_Sentinel',
+  region: aoi,
+  scale: 10, // Forzado a 10m para preservar el detalle de las bandas B8 y B4
+  maxPixels: 1e13
+});
